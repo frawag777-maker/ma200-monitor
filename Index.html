@@ -1,0 +1,543 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>MA200 Monitor</title>
+<script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@300;400;500;600&family=Space+Grotesk:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+<style>
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body { background: #0a0e1a; }
+::-webkit-scrollbar { width: 4px; }
+::-webkit-scrollbar-track { background: #0a0e1a; }
+::-webkit-scrollbar-thumb { background: #2a3550; border-radius: 2px; }
+.tab-btn { background: none; border: none; cursor: pointer; padding: 8px 20px; font-family: 'IBM Plex Mono', monospace; font-size: 13px; color: #4a5980; transition: all .2s; letter-spacing: .05em; border-bottom: 2px solid transparent; }
+.tab-btn.active { color: #38bdf8; border-bottom: 2px solid #38bdf8; }
+.tab-btn:hover { color: #94a3b8; }
+.stock-card { background: #111827; border: 1px solid #1e2d45; border-radius: 10px; padding: 16px 20px; transition: all .2s; }
+.stock-card:hover { transform: translateY(-1px); }
+.stock-card.alert { border-color: #ef4444 !important; background: #150d0d; }
+.stock-card.ok    { border-color: #22c55e44 !important; }
+.tag { display: inline-block; padding: 2px 8px; border-radius: 4px; font-size: 11px; font-weight: 600; letter-spacing: .08em; }
+.tag-alert   { background: #ef444422; color: #ef4444; border: 1px solid #ef444433; }
+.tag-ok      { background: #22c55e22; color: #22c55e; border: 1px solid #22c55e33; }
+.tag-loading { background: #38bdf822; color: #38bdf8; border: 1px solid #38bdf833; }
+.tag-warn    { background: #f59e0b22; color: #f59e0b; border: 1px solid #f59e0b33; }
+input[type=text] { background: #111827; border: 1px solid #1e2d45; color: #e2e8f0; padding: 10px 14px; border-radius: 8px; font-family: 'IBM Plex Mono', monospace; font-size: 13px; outline: none; transition: border .2s; width: 100%; }
+input[type=text]:focus { border-color: #38bdf8; }
+.btn { padding: 10px 18px; border-radius: 8px; border: none; cursor: pointer; font-family: 'IBM Plex Mono', monospace; font-size: 13px; font-weight: 500; transition: all .2s; }
+.btn-primary   { background: #38bdf8; color: #0a0e1a; }
+.btn-primary:hover { background: #7dd3fc; }
+.btn-secondary { background: #1e2d45; color: #94a3b8; }
+.btn-secondary:hover { background: #2a3d5e; color: #e2e8f0; }
+.btn-danger    { background: #ef444415; color: #ef4444; border: 1px solid #ef444433; }
+.btn-danger:hover { background: #ef444425; }
+.pulse { animation: pulse 2s infinite; }
+@keyframes pulse { 0%,100%{opacity:1} 50%{opacity:.4} }
+.bar-bg  { background: #1e2d45; border-radius: 4px; height: 4px; overflow: hidden; margin-top: 10px; }
+.bar-fill{ height: 100%; border-radius: 4px; transition: width .8s ease; }
+.spin { animation: spin 1s linear infinite; display: inline-block; }
+@keyframes spin { from{transform:rotate(0deg)} to{transform:rotate(360deg)} }
+code { background: #1e2d45; padding: 1px 6px; border-radius: 4px; font-size: 11px; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+const { useState, useEffect, useCallback } = React;
+
+const STORAGE_KEY  = "ma200_av1";
+const EMAIL_KEY    = "ma200_email";
+const APIKEY_STORE = "ma200_av_key";
+const BUILTIN_KEY = "2K8QEA02A5BDIUV4";
+
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+// Alpha Vantage: fetch quote + SMA(200) with compact output
+// Returns { symbol, currentPrice, ma200, below, distance, currency }
+async function fetchStockData(symbol) {
+  try {
+    // SMA 200 - returns the latest calculated SMA value
+    const smaUrl = `https://www.alphavantage.co/query?function=SMA&symbol=${encodeURIComponent(symbol)}&interval=daily&time_period=200&series_type=close&apikey=${BUILTIN_KEY}`;
+    // Global quote - current price
+    const quoteUrl = `https://www.alphavantage.co/query?function=GLOBAL_QUOTE&symbol=${encodeURIComponent(symbol)}&apikey=${BUILTIN_KEY}`;
+
+    const [smaRes, quoteRes] = await Promise.all([
+      fetch(smaUrl,   { signal: AbortSignal.timeout(15000) }),
+      fetch(quoteUrl, { signal: AbortSignal.timeout(15000) }),
+    ]);
+
+    const [smaJson, quoteJson] = await Promise.all([smaRes.json(), quoteRes.json()]);
+
+    // Check for rate limit message
+    if (smaJson.Note || smaJson.Information) {
+      return { symbol, error: true, rateLimit: true };
+    }
+
+    const smaData   = smaJson["Technical Analysis: SMA"];
+    const quoteData = quoteJson["Global Quote"];
+
+    if (!smaData || !quoteData || !quoteData["05. price"]) {
+      return { symbol, error: true };
+    }
+
+    // Get the most recent SMA value
+    const latestDate   = Object.keys(smaData)[0];
+    const ma200        = parseFloat(smaData[latestDate]["SMA"]);
+    const currentPrice = parseFloat(quoteData["05. price"]);
+
+    if (isNaN(ma200) || isNaN(currentPrice)) return { symbol, error: true };
+
+    const upper = symbol.toUpperCase();
+    const currency =
+      upper.endsWith(".DE") || upper.endsWith(".AS") ? "EUR" :
+      upper.endsWith(".L")  ? "GBP" : "USD";
+
+    return {
+      symbol,
+      currentPrice,
+      ma200,
+      below:    currentPrice < ma200,
+      distance: ((currentPrice - ma200) / ma200) * 100,
+      currency,
+    };
+  } catch(e) {
+    return { symbol, error: true };
+  }
+}
+
+// ─── StockCard ────────────────────────────────────────────────────────────────
+function StockCard({ s, onRemove, loading }) {
+  if (loading) return (
+    <div className="stock-card">
+      <div style={{display:"flex",justifyContent:"space-between",alignItems:"center"}}>
+        <div style={{display:"flex",alignItems:"center",gap:10}}>
+          <span style={{fontFamily:"'Space Grotesk',sans-serif",fontWeight:700,fontSize:16,color:"#e2e8f0"}}>{s}</span>
+          <span className="tag tag-loading"><span className="spin">⟳</span> LÄDT</span>
+        </div>
+        <button className="btn btn-danger" style={{padding:"6px 12px",fontSize:12}} onClick={() => onRemove(s)}>✕</button>
+      </div>
+    </div>
+  );
+  if (s.error) return (
+    <div className="stock-card" style={{borderColor: s.rateLimit ? "#38bdf844" : "#f59e0b44"}}>
+      <div style={{display:"flex",justifyContent:"space-between",alignItems:"center"}}>
+        <div style={{display:"flex",alignItems:"center",gap:10}}>
+          <span style={{fontFamily:"'Space Grotesk',sans-serif",fontWeight:700,fontSize:16,color:"#e2e8f0"}}>{s.symbol}</span>
+          <span className="tag" style={s.rateLimit
+            ? {background:"#38bdf822",color:"#38bdf8",border:"1px solid #38bdf833"}
+            : {background:"#f59e0b22",color:"#f59e0b",border:"1px solid #f59e0b33"}}>
+            {s.rateLimit ? "⏳ RATE LIMIT" : "⚠ NICHT GEFUNDEN"}
+          </span>
+        </div>
+        <button className="btn btn-danger" style={{padding:"6px 12px",fontSize:12}} onClick={() => onRemove(s.symbol)}>✕</button>
+      </div>
+      <div style={{fontSize:11,color:"#4a5980",marginTop:8}}>
+        {s.rateLimit
+          ? "API-Limit erreicht (5 Req/Min). Bitte 60 Sek. warten, dann ↻ Aktualisieren."
+          : <>Symbol unbekannt. US: <code>AAPL</code> · DE: <code>SAP.DE</code> · Crypto: <code>BTC<br/>Hinweis: Alpha Vantage unterstützt keine Krypto im kostenlosen Plan.</code></>
+        }
+      </div>
+    </div>
+  );
+  const barWidth = Math.min(Math.abs(s.distance || 0) * 4, 100);
+  return (
+    <div className={`stock-card ${s.below ? "alert" : "ok"}`}>
+      <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start"}}>
+        <div style={{flex:1}}>
+          <div style={{display:"flex",alignItems:"center",gap:10,marginBottom:10,flexWrap:"wrap"}}>
+            <span style={{fontFamily:"'Space Grotesk',sans-serif",fontWeight:700,fontSize:17,color:"#f8fafc"}}>{s.symbol}</span>
+            <span className={`tag ${s.below ? "tag-alert" : "tag-ok"}`}>
+              {s.below ? "▼ UNTER MA200" : "▲ ÜBER MA200"}
+            </span>
+          </div>
+          <div style={{display:"grid",gridTemplateColumns:"repeat(3,auto)",gap:"4px 28px",fontSize:12}}>
+            <div><span style={{color:"#4a5980"}}>Kurs: </span><strong style={{color:"#f8fafc"}}>{s.currentPrice?.toFixed(2)} {s.currency}</strong></div>
+            <div><span style={{color:"#4a5980"}}>MA200: </span><strong style={{color:"#94a3b8"}}>{s.ma200?.toFixed(2)}</strong></div>
+            <div><span style={{color:"#4a5980"}}>Abstand: </span>
+              <strong style={{color: s.below ? "#ef4444" : "#22c55e"}}>
+                {s.distance > 0 ? "+" : ""}{s.distance?.toFixed(2)}%
+              </strong>
+            </div>
+          </div>
+          <div className="bar-bg">
+            <div className="bar-fill" style={{width:`${barWidth}%`,background:s.below?"#ef4444":"#22c55e"}} />
+          </div>
+        </div>
+        <button className="btn btn-danger" style={{marginLeft:16,padding:"6px 12px",fontSize:12}} onClick={() => onRemove(s.symbol)}>✕</button>
+      </div>
+    </div>
+  );
+}
+
+// ─── Setup Screen ─────────────────────────────────────────────────────────────
+function SetupScreen({ onSave }) {
+  const [key, setKey] = useState("");
+  const [testing, setTesting] = useState(false);
+  const [error, setError] = useState("");
+
+  const testAndSave = async () => {
+    const k = key.trim();
+    if (!k) return;
+    setTesting(true); setError("");
+    const result = await fetchStockData("AAPL", k);
+    setTesting(false);
+    if (result.error && !result.rateLimit) {
+      setError("API-Key ungültig. Bitte prüfen und erneut versuchen.");
+    } else {
+      onSave(k);
+    }
+  };
+
+  return (
+    <div style={{minHeight:"100vh",background:"#0a0e1a",fontFamily:"'IBM Plex Mono',monospace",color:"#e2e8f0",display:"flex",alignItems:"center",justifyContent:"center",padding:24}}>
+      <div style={{maxWidth:520,width:"100%"}}>
+        <div style={{textAlign:"center",marginBottom:40}}>
+          <div style={{fontFamily:"'Space Grotesk',sans-serif",fontSize:28,fontWeight:700,color:"#f8fafc"}}>
+            MA<span style={{color:"#38bdf8"}}>200</span> Monitor
+          </div>
+          <div style={{fontSize:12,color:"#4a5980",marginTop:6}}>Einmalige Einrichtung · dauert 2 Minuten</div>
+        </div>
+        <div style={{background:"#111827",border:"1px solid #1e2d45",borderRadius:14,padding:28}}>
+          <div style={{fontFamily:"'Space Grotesk',sans-serif",fontSize:16,fontWeight:600,marginBottom:20,color:"#f8fafc"}}>🔑 Alpha Vantage API-Key</div>
+          <div style={{background:"#0d1421",border:"1px solid #1e2d45",borderRadius:10,padding:18,marginBottom:22,fontSize:12,lineHeight:1.9,color:"#94a3b8"}}>
+            <div style={{color:"#38bdf8",fontWeight:600,marginBottom:8}}>Kostenlosen API-Key holen (1 Minute):</div>
+            <div><span style={{color:"#38bdf8"}}>1.</span> Gehe zu <a href="https://www.alphavantage.co/support/#api-key" target="_blank" style={{color:"#38bdf8",textDecoration:"underline"}}>alphavantage.co/support/#api-key</a></div>
+            <div><span style={{color:"#38bdf8"}}>2.</span> Formular ausfüllen (Name + E-Mail genügt)</div>
+            <div><span style={{color:"#38bdf8"}}>3.</span> API-Key wird sofort angezeigt – kopieren</div>
+            <div><span style={{color:"#38bdf8"}}>4.</span> Key hier einfügen → Verbinden klicken</div>
+            <div style={{marginTop:10,padding:"8px 12px",background:"#0a0e1a",borderRadius:6,color:"#4a5980"}}>
+              ✓ 25 Anfragen/Tag kostenlos · direkte Verbindung · kein Proxy<br/>
+              ⚠ Max. 5 Anfragen/Minute → Aktien werden nacheinander geladen
+            </div>
+          </div>
+          <div style={{marginBottom:14}}>
+            <div style={{fontSize:11,color:"#4a5980",marginBottom:8,letterSpacing:".06em"}}>DEIN API-KEY</div>
+            <input type="text" placeholder="z.B. ABCDEFGHIJ123456" value={key}
+              onChange={e => setKey(e.target.value)}
+              onKeyDown={e => e.key==="Enter" && testAndSave()} />
+          </div>
+          {error && <div style={{background:"#ef444415",border:"1px solid #ef444433",borderRadius:8,padding:"10px 14px",marginBottom:14,fontSize:12,color:"#ef4444"}}>✕ {error}</div>}
+          <button className="btn btn-primary" style={{width:"100%",padding:12,fontSize:14}}
+            onClick={testAndSave} disabled={testing || !key.trim()}>
+            {testing ? <span><span className="spin">⟳</span> Wird getestet…</span> : "Verbinden & loslegen →"}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ─── Main App ─────────────────────────────────────────────────────────────────
+function App() {
+  const [apiKey, setApiKey]     = useState(() => localStorage.getItem(APIKEY_STORE) || BUILTIN_KEY);
+  const [stocks, setStocks]     = useState(() => { try { return JSON.parse(localStorage.getItem(STORAGE_KEY)||"[]"); } catch { return []; }});
+  const [input, setInput]       = useState("");
+  const [emailInput, setEmailInput] = useState("");
+  const [email, setEmail]       = useState(() => localStorage.getItem(EMAIL_KEY)||"");
+  const [results, setResults]   = useState({});
+  const [loading, setLoading]   = useState({});
+  const [lastUpdate, setLastUpdate] = useState(null);
+  const [tab, setTab]           = useState("dashboard");
+  const [emailSaved, setEmailSaved] = useState(false);
+  const [rateLimitMsg, setRateLimitMsg] = useState(false);
+
+  useEffect(() => { localStorage.setItem(STORAGE_KEY, JSON.stringify(stocks)); }, [stocks]);
+
+  // Sequential fetch with 13s delay to respect 5 req/min = 1 req/12s
+  const fetchAll = useCallback(async (syms) => {
+    const list = syms !== undefined ? syms : stocks;
+    if (!list.length || !apiKey) return;
+    setRateLimitMsg(false);
+    const newLoading = {};
+    list.forEach(s => newLoading[s] = true);
+    setLoading(prev => ({...prev,...newLoading}));
+
+    for (let i = 0; i < list.length; i++) {
+      const sym = list[i];
+      const data = await fetchStockData(sym);
+      if (data.rateLimit) setRateLimitMsg(true);
+      setResults(prev => ({...prev, [sym]: data}));
+      setLoading(prev => ({...prev, [sym]: false}));
+      // 13s gap between requests (Alpha Vantage: 5/min free)
+      if (i < list.length - 1) await sleep(13000);
+    }
+    setLastUpdate(new Date());
+  }, [stocks, apiKey]);
+
+  useEffect(() => { if (stocks.length && apiKey) fetchAll(stocks); }, []);
+
+  const addStock = () => {
+    const sym = input.trim().toUpperCase();
+    if (!sym || stocks.includes(sym)) { setInput(""); return; }
+    setStocks(prev => [...prev, sym]);
+    setInput("");
+    setLoading(prev => ({...prev,[sym]:true}));
+    fetchStockData(sym).then(data => {
+      setResults(prev => ({...prev,[sym]:data}));
+      setLoading(prev => ({...prev,[sym]:false}));
+      setLastUpdate(new Date());
+    });
+  };
+
+  const removeStock = (sym) => {
+    setStocks(prev => prev.filter(s => s !== sym));
+    setResults(prev => { const n={...prev}; delete n[sym]; return n; });
+    setLoading(prev => { const n={...prev}; delete n[sym]; return n; });
+  };
+
+  const saveEmail = () => {
+    const e = emailInput.trim(); if (!e) return;
+    setEmail(e); localStorage.setItem(EMAIL_KEY, e);
+    setEmailInput(""); setEmailSaved(true);
+    setTimeout(() => setEmailSaved(false), 3000);
+  };
+
+  if (!apiKey) return <SetupScreen onSave={k => { localStorage.setItem(APIKEY_STORE,k); setApiKey(k); }} />;
+
+  const alertStocks = stocks.map(s => results[s]).filter(r => r && !r.error && r.below);
+  const okStocks    = stocks.map(s => results[s]).filter(r => r && !r.error && !r.below);
+  const errorStocks = stocks.map(s => results[s]).filter(r => r && r.error);
+  const anyLoading  = Object.values(loading).some(Boolean);
+  const loadingList = stocks.filter(s => loading[s]);
+
+  const mailtoLink = () => {
+    if (!email || !alertStocks.length) return null;
+    const subject = encodeURIComponent(`⚠️ MA200 Alert: ${alertStocks.length} Aktie(n) unter 200-Tage-Linie`);
+    const body = encodeURIComponent(
+      `Hallo,\n\nfolgende Aktien haben die 200-Tage-Linie unterschritten:\n\n` +
+      alertStocks.map(s => `• ${s.symbol}\n  Kurs: ${s.currentPrice?.toFixed(2)} ${s.currency} | MA200: ${s.ma200?.toFixed(2)} | Abstand: ${s.distance?.toFixed(2)}%`).join('\n\n') +
+      `\n\nStand: ${lastUpdate?.toLocaleString('de-DE')}\n\nViele Grüße`
+    );
+    return `mailto:${email}?subject=${subject}&body=${body}`;
+  };
+
+  return (
+    <div style={{minHeight:"100vh",background:"#0a0e1a",fontFamily:"'IBM Plex Mono',monospace",color:"#e2e8f0"}}>
+      {/* Header */}
+      <div style={{background:"#070b14",borderBottom:"1px solid #1e2d45",padding:"0 32px"}}>
+        <div style={{maxWidth:960,margin:"0 auto",display:"flex",alignItems:"center",justifyContent:"space-between",paddingTop:20}}>
+          <div>
+            <div style={{fontFamily:"'Space Grotesk',sans-serif",fontSize:22,fontWeight:700,color:"#f8fafc"}}>
+              MA<span style={{color:"#38bdf8"}}>200</span> Monitor
+            </div>
+            <div style={{fontSize:11,color:"#4a5980",marginTop:2}}>200-Tage-Gleitender-Durchschnitt · Depot Überwachung</div>
+          </div>
+          <div style={{display:"flex",alignItems:"center",gap:12}}>
+            {alertStocks.length > 0 && (
+              <div className="pulse" style={{background:"#ef444422",border:"1px solid #ef444433",borderRadius:8,padding:"6px 14px",fontSize:12,color:"#ef4444"}}>
+                ⚠ {alertStocks.length} ALERT{alertStocks.length>1?"S":""}
+              </div>
+            )}
+            {anyLoading && (
+              <div style={{fontSize:11,color:"#38bdf8",display:"flex",flexDirection:"column",alignItems:"flex-end",gap:2}}>
+                <span><span className="spin">⟳</span> Lädt {loadingList[0]}…</span>
+                <span style={{color:"#2a3d5e",fontSize:10}}>{loadingList.length} verbleibend · ~{loadingList.length*13}s</span>
+              </div>
+            )}
+            {lastUpdate && !anyLoading && <div style={{fontSize:11,color:"#4a5980"}}>Stand: {lastUpdate.toLocaleTimeString('de-DE')}</div>}
+          </div>
+        </div>
+        <div style={{maxWidth:960,margin:"12px auto 0",display:"flex",gap:4}}>
+          {[["dashboard","📊 Dashboard"],["settings","⚙ Einstellungen"],["help","❓ Hilfe"]].map(([t,label]) => (
+            <button key={t} className={`tab-btn ${tab===t?"active":""}`} onClick={() => setTab(t)}>{label}</button>
+          ))}
+        </div>
+      </div>
+
+      <div style={{maxWidth:960,margin:"0 auto",padding:"28px 32px"}}>
+
+        {/* Rate limit warning */}
+        {rateLimitMsg && (
+          <div style={{background:"#0d1421",border:"1px solid #38bdf833",borderRadius:10,padding:"12px 18px",marginBottom:20,fontSize:12,color:"#38bdf8",display:"flex",justifyContent:"space-between",alignItems:"center"}}>
+            <span>⏳ API-Limit erreicht (5 Req/Min). Betroffene Symbole nach 60 Sekunden mit ↻ neu laden.</span>
+            <button className="btn" style={{padding:"4px 10px",fontSize:11,background:"#38bdf815",color:"#38bdf8",border:"1px solid #38bdf833"}} onClick={() => setRateLimitMsg(false)}>✕</button>
+          </div>
+        )}
+
+        {/* Dashboard */}
+        {tab === "dashboard" && <>
+          <div style={{display:"grid",gridTemplateColumns:"repeat(3,1fr)",gap:16,marginBottom:28}}>
+            {[
+              {label:"Aktien gesamt", value:stocks.length,       color:"#38bdf8"},
+              {label:"Unter MA200 ⚠", value:alertStocks.length,  color:alertStocks.length>0?"#ef4444":"#4a5980"},
+              {label:"Über MA200 ✓",  value:okStocks.length,     color:okStocks.length>0?"#22c55e":"#4a5980"},
+            ].map(s => (
+              <div key={s.label} style={{background:"#111827",border:"1px solid #1e2d45",borderRadius:10,padding:"16px 20px"}}>
+                <div style={{fontSize:11,color:"#4a5980",marginBottom:6,letterSpacing:".08em"}}>{s.label.toUpperCase()}</div>
+                <div style={{fontFamily:"'Space Grotesk',sans-serif",fontSize:34,fontWeight:700,color:s.color}}>{s.value}</div>
+              </div>
+            ))}
+          </div>
+
+          <div style={{display:"flex",gap:10,marginBottom:24}}>
+            <input type="text"
+              placeholder="Ticker eingeben (z.B. AAPL, SAP.DE) + Enter"
+              value={input} onChange={e => setInput(e.target.value)}
+              onKeyDown={e => e.key==="Enter" && addStock()} />
+            <button className="btn btn-primary" onClick={addStock} style={{whiteSpace:"nowrap"}}>+ Hinzufügen</button>
+            <button className="btn btn-secondary" onClick={() => fetchAll(stocks)} style={{whiteSpace:"nowrap"}} disabled={anyLoading}>↻ Alle</button>
+          </div>
+
+          {/* Rate limit info */}
+          <div style={{background:"#0a0e1a",border:"1px solid #1e2d45",borderRadius:8,padding:"10px 14px",marginBottom:20,fontSize:11,color:"#2a3d5e",display:"flex",gap:8,alignItems:"center"}}>
+            ℹ Alpha Vantage erlaubt 5 Anfragen/Minute — Aktien werden mit 13s Abstand geladen. Bei {stocks.length > 0 ? stocks.length : "N"} Aktien ≈ {Math.ceil((stocks.length||1)*13/60)} Min.
+          </div>
+
+          {alertStocks.length > 0 && email && mailtoLink() && (
+            <a href={mailtoLink()} style={{textDecoration:"none",display:"block",marginBottom:20}}>
+              <div style={{background:"#150d0d",border:"1px solid #ef444444",borderRadius:10,padding:"12px 18px",display:"flex",alignItems:"center",justifyContent:"space-between"}}>
+                <span style={{color:"#ef4444",fontSize:13}}>⚠ {alertStocks.length} Aktie(n) unter der 200-Tage-Linie</span>
+                <span style={{fontSize:11,color:"#ef444499",background:"#ef444415",padding:"4px 10px",borderRadius:6}}>📧 E-Mail-Alert senden →</span>
+              </div>
+            </a>
+          )}
+          {alertStocks.length > 0 && !email && (
+            <div style={{background:"#12100a",border:"1px solid #f59e0b33",borderRadius:10,padding:"12px 18px",marginBottom:20,fontSize:12,color:"#f59e0b"}}>
+              💡 Tipp: E-Mail unter <strong>Einstellungen</strong> hinterlegen für Alert-Mails.
+            </div>
+          )}
+
+          {alertStocks.length > 0 && (
+            <div style={{marginBottom:24}}>
+              <div style={{fontSize:11,color:"#ef4444",letterSpacing:".1em",marginBottom:12,display:"flex",alignItems:"center",gap:8}}>
+                ▼ UNTER MA200 <span style={{background:"#ef444422",color:"#ef4444",padding:"1px 8px",borderRadius:4}}>{alertStocks.length}</span>
+              </div>
+              <div style={{display:"grid",gap:10}}>
+                {alertStocks.map(s => <StockCard key={s.symbol} s={s} onRemove={removeStock} loading={false} />)}
+              </div>
+            </div>
+          )}
+
+          {loadingList.map(sym => (
+            <div key={sym} style={{marginBottom:10}}>
+              <StockCard s={sym} onRemove={removeStock} loading={true} />
+            </div>
+          ))}
+
+          {okStocks.length > 0 && (
+            <div style={{marginBottom:24}}>
+              <div style={{fontSize:11,color:"#22c55e",letterSpacing:".1em",marginBottom:12,display:"flex",alignItems:"center",gap:8}}>
+                ▲ ÜBER MA200 <span style={{background:"#22c55e22",color:"#22c55e",padding:"1px 8px",borderRadius:4}}>{okStocks.length}</span>
+              </div>
+              <div style={{display:"grid",gap:10}}>
+                {okStocks.map(s => <StockCard key={s.symbol} s={s} onRemove={removeStock} loading={false} />)}
+              </div>
+            </div>
+          )}
+
+          {errorStocks.length > 0 && (
+            <div style={{marginBottom:24}}>
+              <div style={{fontSize:11,color:"#f59e0b",letterSpacing:".1em",marginBottom:12}}>⚠ FEHLER</div>
+              <div style={{display:"grid",gap:10}}>
+                {errorStocks.map(s => <StockCard key={s.symbol} s={s} onRemove={removeStock} loading={false} />)}
+              </div>
+            </div>
+          )}
+
+          {stocks.length === 0 && (
+            <div style={{textAlign:"center",padding:"80px 20px",color:"#2a3550"}}>
+              <div style={{fontSize:48,marginBottom:16}}>📈</div>
+              <div style={{fontFamily:"'Space Grotesk',sans-serif",fontSize:18,marginBottom:8,color:"#3a4d6a"}}>Depot ist leer</div>
+              <div style={{fontSize:13}}>Füge deine ersten Aktien über das Eingabefeld oben hinzu.</div>
+              <div style={{fontSize:12,marginTop:8,color:"#1e2d45"}}>z.B. AAPL · MU · ANET · SAP.DE · IBM</div>
+            </div>
+          )}
+        </>}
+
+        {/* Einstellungen */}
+        {tab === "settings" && (
+          <div style={{maxWidth:520}}>
+            <div style={{fontFamily:"'Space Grotesk',sans-serif",fontSize:18,fontWeight:600,marginBottom:24,color:"#f8fafc"}}>Einstellungen</div>
+
+            <div style={{background:"#111827",border:"1px solid #1e2d45",borderRadius:12,padding:24,marginBottom:20}}>
+              <div style={{fontFamily:"'Space Grotesk',sans-serif",fontWeight:600,marginBottom:4,color:"#f8fafc"}}>🔑 API-Key</div>
+              <div style={{fontSize:12,color:"#4a5980",marginBottom:14,lineHeight:1.6}}>
+                Aktueller Key: <span style={{color:"#38bdf8"}}>{apiKey.substring(0,8)}…</span>
+              </div>
+              <button className="btn btn-danger" style={{fontSize:12}} onClick={() => {
+                if(confirm("API-Key löschen und neu einrichten?")) {
+                  localStorage.removeItem(APIKEY_STORE); setApiKey("");
+                }
+              }}>API-Key ändern</button>
+            </div>
+
+            <div style={{background:"#111827",border:"1px solid #1e2d45",borderRadius:12,padding:24,marginBottom:20}}>
+              <div style={{fontFamily:"'Space Grotesk',sans-serif",fontWeight:600,marginBottom:4,color:"#f8fafc"}}>📧 E-Mail für Alerts</div>
+              <div style={{fontSize:12,color:"#4a5980",marginBottom:16,lineHeight:1.6}}>Bei Alerts öffnet sich ein vorgefertigtes E-Mail.</div>
+              {email && (
+                <div style={{background:"#22c55e15",border:"1px solid #22c55e33",borderRadius:8,padding:"10px 14px",marginBottom:14,fontSize:12,color:"#22c55e",display:"flex",justifyContent:"space-between",alignItems:"center"}}>
+                  <span>✓ {email}</span>
+                  <button className="btn" style={{padding:"4px 10px",fontSize:11,background:"#22c55e22",color:"#22c55e",border:"1px solid #22c55e33"}} onClick={() => { setEmail(""); localStorage.removeItem(EMAIL_KEY); }}>Löschen</button>
+                </div>
+              )}
+              {emailSaved && <div style={{background:"#38bdf822",border:"1px solid #38bdf833",borderRadius:8,padding:"8px 14px",marginBottom:12,fontSize:12,color:"#38bdf8"}}>✓ Gespeichert!</div>}
+              <div style={{display:"flex",gap:10}}>
+                <input type="text" placeholder="deine@email.de" value={emailInput}
+                  onChange={e => setEmailInput(e.target.value)}
+                  onKeyDown={e => e.key==="Enter" && saveEmail()} />
+                <button className="btn btn-primary" onClick={saveEmail} style={{whiteSpace:"nowrap"}}>Speichern</button>
+              </div>
+            </div>
+
+            <div style={{background:"#111827",border:"1px solid #1e2d45",borderRadius:12,padding:24}}>
+              <div style={{fontFamily:"'Space Grotesk',sans-serif",fontWeight:600,marginBottom:12,color:"#f8fafc"}}>🗑 Depot zurücksetzen</div>
+              <button className="btn btn-danger" onClick={() => {
+                if(confirm("Alle Aktien löschen?")) { setStocks([]); setResults({}); setLoading({}); localStorage.removeItem(STORAGE_KEY); }
+              }}>Alle Aktien löschen</button>
+            </div>
+          </div>
+        )}
+
+        {/* Hilfe */}
+        {tab === "help" && (
+          <div style={{maxWidth:600}}>
+            <div style={{fontFamily:"'Space Grotesk',sans-serif",fontSize:18,fontWeight:600,marginBottom:24,color:"#f8fafc"}}>Hilfe & Ticker-Format</div>
+            {[
+              {title:"🇺🇸 US-Aktien",      examples:["AAPL – Apple","MSFT – Microsoft","NVDA – NVIDIA","ANET – Arista Networks","MU – Micron","TSLA – Tesla","IBM – IBM","AMZN – Amazon"]},
+              {title:"🇩🇪 Deutsche Aktien", examples:["SAP.DE – SAP","BAS.DE – BASF","VOW3.DE – Volkswagen","SIE.DE – Siemens","ALV.DE – Allianz","DBK.DE – Deutsche Bank"]},
+              {title:"📦 ETFs (US)",        examples:["SPY – S&P 500","QQQ – Nasdaq-100","VTI – Vanguard Total Market","GLD – Gold ETF"]},
+            ].map(section => (
+              <div key={section.title} style={{background:"#111827",border:"1px solid #1e2d45",borderRadius:12,padding:20,marginBottom:16}}>
+                <div style={{fontFamily:"'Space Grotesk',sans-serif",fontWeight:600,marginBottom:12,color:"#f8fafc"}}>{section.title}</div>
+                <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:"6px 16px"}}>
+                  {section.examples.map(e => (
+                    <div key={e} style={{fontSize:12,fontFamily:"'IBM Plex Mono',monospace"}}>
+                      <span style={{color:"#38bdf8"}}>{e.split(" – ")[0]}</span>
+                      <span style={{color:"#4a5980"}}> – {e.split(" – ")[1]}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ))}
+            <div style={{background:"#0d1421",border:"1px solid #f59e0b22",borderRadius:12,padding:20,marginBottom:16}}>
+              <div style={{fontFamily:"'Space Grotesk',sans-serif",fontWeight:600,marginBottom:10,color:"#f59e0b"}}>⚠ Hinweise Alpha Vantage Free</div>
+              <div style={{fontSize:12,color:"#4a5980",lineHeight:1.8}}>
+                · Max. <strong style={{color:"#94a3b8"}}>25 Anfragen/Tag</strong> (= 25 Symbole aktualisieren)<br/>
+                · Max. <strong style={{color:"#94a3b8"}}>5 Anfragen/Minute</strong> → 13s Pause zwischen Symbolen<br/>
+                · <strong style={{color:"#94a3b8"}}>Kein Krypto</strong> im kostenlosen Plan<br/>
+                · Deutsche Aktien: Ticker mit <code>.DE</code> Suffix
+              </div>
+            </div>
+            <div style={{background:"#0d1421",border:"1px solid #1e2d45",borderRadius:12,padding:20}}>
+              <div style={{fontFamily:"'Space Grotesk',sans-serif",fontWeight:600,marginBottom:10,color:"#f8fafc"}}>ℹ Über die 200-Tage-Linie</div>
+              <div style={{fontSize:12,color:"#4a5980",lineHeight:1.9}}>
+                Der MA200 ist der Durchschnittskurs der letzten 200 Handelstage.<br/>
+                <span style={{color:"#22c55e"}}>▲ Kurs über MA200</span> → langfristiger Aufwärtstrend<br/>
+                <span style={{color:"#ef4444"}}>▼ Kurs unter MA200</span> → mögliches Warnsignal
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+</script>
+</body>
+</html>
