@@ -1,2 +1,2 @@
-# ma200-monitor
+# ma200-monitor.index
 Sma200
